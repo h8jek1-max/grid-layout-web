@@ -1,0 +1,1394 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="UTF-8">
+<title>SmartTable – stránkovaná tabulka s vyhledáváním</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin: 8px; font-family: system-ui, -apple-system, sans-serif; background: #fff; }
+</style>
+</head>
+<body>
+
+<!-- ============================================================
+     TABULKA: stačí holé <table> jen s id (+ display:none, aby se
+     velká tabulka při načítání nevykreslovala). Žádné styly, žádné
+     onclick, žádný vyhledávací div – to vše vytvoří SmartTable.
+     ============================================================ -->
+<table id="lek" style="display:none">
+  <thead>
+    <tr>
+      <th>Společný_Klíč</th><th>ID</th><th>Klimaticka_Oblast</th><th>Cesky_Nazev</th>
+      <th>Typ_Rostliny</th><th>Vyska_m</th><th>Hmotnost_kg</th><th>Datum</th><th>Poznamka</th>
+    </tr>
+  </thead>
+  <tbody></tbody>
+</table>
+
+<!-- ============ DEMO DATA (smazat, v ostrém provozu je vypíše PHP) ============ -->
+<script>
+(function () {
+  var rody = ['Vigna','Salix','Quercus','Tilia','Malus','Pyrus','Prunus','Corylus','Sambucus','Rosa','Alnus','Betula'];
+  var druhy = ['unguiculata','alba','robur','cordata','domestica','communis','avium','avellana','nigra','canina','glutinosa','pendula'];
+  var obl = ['Tropy','Mírné pásmo','Subtropy','Boreální','Středomoří','Horské'];
+  var typ = ['Jednoletá bylina','Strom','Keř','Popínavka','Trvalka'];
+  var cz = ['Vigna čínská polní','Vrba bílá','Dub letní','Lípa srdčitá','Jabloň domácí','Hrušeň obecná','Třešeň ptačí','Líska obecná','Bez černý','Růže šípková','Olše lepkavá','Bříza bělokorá'];
+  var pozn = ['Dobře snáší sucho.','Vhodná do agrolesnických pásů, fixuje dusík a zlepšuje strukturu půdy.','Citlivá na pozdní mrazy.','Medonosná.','Nenáročná na půdu, rychle roste a poskytuje stín i biomasu pro mulčování.',''];
+  var s = 12345; function rnd() { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }
+  var h = [], N = 12000;
+  for (var i = 0; i < N; i++) {
+    var a = Math.floor(rnd() * rody.length), b = Math.floor(rnd() * druhy.length);
+    var vy = (rnd() * 30).toFixed(1).replace('.', ',');
+    var hm = Math.round(rnd() * 90000) / 100;
+    var d = 1 + Math.floor(rnd() * 28), m = 1 + Math.floor(rnd() * 12), r = 2015 + Math.floor(rnd() * 11);
+    h.push('<tr><td>' + rody[a] + ' ' + druhy[b] + ' </td><td>' + (i + 1) + ' </td><td>' + obl[Math.floor(rnd() * obl.length)] +
+      ' </td><td>' + cz[a] + ' ' + (i % 7) + ' </td><td>' + typ[Math.floor(rnd() * typ.length)] + ' </td><td>' + vy +
+      '</td><td>' + String(hm).replace('.', ',') + '</td><td>' + d + '.' + m + '.' + r + '</td><td>' + pozn[Math.floor(rnd() * pozn.length)] + '</td></tr>');
+  }
+  document.querySelector('#lek tbody').innerHTML = h.join('');
+})();
+</script>
+
+<!-- ============================================================
+     KNIHOVNA SmartTable
+     Použití:  new SmartTable('idTabulky');
+               new SmartTable('idTabulky', { strankovani: false });   // stránkování vypnuto
+               new SmartTable('idTabulky', { data: { radky: [[...],[...]] } }); // data z JSONu
+     ============================================================ -->
+<script>
+(function () {
+'use strict';
+
+const COLL_BASE = new Intl.Collator('cs', { sensitivity: 'base' });
+const COLL = new Intl.Collator('cs');
+const NF = new Intl.NumberFormat('cs-CZ', { maximumFractionDigits: 6 });
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/* ---------- CSV (první řádek = záhlaví, oddělovač ; , uvozovky "" ) po částech s procenty ---------- */
+async function parsujCsv(text, delim, prog) {
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const rows = [], n = text.length; let i = 0, row = [], cnt = 0, t0 = performance.now();
+    const flush = () => { if (!(row.length === 1 && row[0] === '')) rows.push(row); row = []; };
+    while (i < n) {
+        let f = '';
+        if (text.charCodeAt(i) === 34) {
+            i++;
+            for (;;) {
+                const j = text.indexOf('"', i);
+                if (j < 0) { f += text.slice(i); i = n; break; }
+                f += text.slice(i, j);
+                if (text.charCodeAt(j + 1) === 34) { f += '"'; i = j + 2; } else { i = j + 1; break; }
+            }
+        }
+        let e = i;
+        while (e < n) { const c = text[e]; if (c === delim || c === '\n' || c === '\r') break; e++; }
+        f += text.slice(i, e); i = e; row.push(f);
+        if (i >= n) break;
+        const c = text[i];
+        if (c === delim) { i++; if (i >= n) { row.push(''); break; } }
+        else { if (c === '\r' && text[i + 1] === '\n') i++; i++; flush(); }
+        if ((++cnt & 2047) === 0 && performance.now() - t0 > 40) {
+            await new Promise(r => setTimeout(r)); if (prog) prog(i / n); t0 = performance.now();
+        }
+    }
+    if (row.length) flush();
+    return rows;
+}
+
+/* ---------- BUBLINA (port z klima_agro.html: napovedaRozhodni + třída Bublina) ---------- */
+function stRozhodni(b, vw, vh, vyska, pevna) {
+    const PHI = 1.618033988749895, OKRAJ = 8, SIPKA = 10, MEZERA = 2, MIN_SIRKA = 220, KROK = 16;
+    const omez = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+    const odstup = SIPKA + MEZERA;
+    const zvetsi = (maxW, maxH, w0) => {
+        for (let w = omez(w0, Math.min(MIN_SIRKA, maxW), maxW); ; w += KROK) {
+            if (w > maxW) w = maxW;
+            const h = vyska(w);
+            if (h <= maxH) return { w, h };
+            if (w >= maxW) return null;
+        }
+    };
+    let nat;
+    if (pevna && pevna.w) nat = { w: Math.min(pevna.w, vw - 2 * OKRAJ), h: 0, pevna: true }, nat.h = pevna.h || vyska(nat.w);
+    else {
+        const portret = vh > vw;
+        let w = Math.min(500, vw - 2 * OKRAJ), h = vyska(w);
+        for (let i = 0; i < 6; i++) {
+            const A = w * h;
+            w = omez(Math.sqrt(portret ? A / PHI : A * PHI), Math.min(MIN_SIRKA, vw - 2 * OKRAJ), vw - 2 * OKRAJ);
+            h = vyska(w);
+        }
+        nat = { w, h, pevna: false };
+    }
+    const strany = [
+        { strana: 'dole', maxW: vw - 2 * OKRAJ, maxH: vh - b.bottom - odstup - OKRAJ },
+        { strana: 'nahore', maxW: vw - 2 * OKRAJ, maxH: b.top - odstup - OKRAJ },
+        { strana: 'vpravo', maxW: vw - b.right - odstup - OKRAJ, maxH: vh - 2 * OKRAJ },
+        { strana: 'vlevo', maxW: b.left - odstup - OKRAJ, maxH: vh - 2 * OKRAJ }
+    ].filter(s => s.maxW >= MIN_SIRKA && s.maxH >= 80).sort((a, c) => c.maxW * c.maxH - a.maxW * a.maxH);
+    const umisti = (s, w, h) => {
+        let left, top, sipka;
+        const cx = b.left + b.width / 2, cy = b.top + b.height / 2;
+        if (s === 'dole' || s === 'nahore') {
+            left = omez(cx - w / 2, OKRAJ, vw - OKRAJ - w);
+            top = (s === 'dole') ? b.bottom + odstup : b.top - odstup - h;
+            sipka = omez(cx - left, 16, w - 16);
+        } else {
+            top = omez(cy - h / 2, OKRAJ, vh - OKRAJ - h);
+            left = (s === 'vpravo') ? b.right + odstup : b.left - odstup - w;
+            sipka = omez(cy - top, 16, h - 16);
+        }
+        return { rezim: 'kotvene', strana: s, w, h, left, top, sipka };
+    };
+    for (const s of strany) if (nat.w <= s.maxW && nat.h <= s.maxH) return umisti(s.strana, nat.w, nat.h);
+    if (!nat.pevna) for (const s of strany) { const r = zvetsi(s.maxW, s.maxH, nat.w); if (r) return umisti(s.strana, r.w, r.h); }
+    const aw = vw - 2 * OKRAJ, ah = vh - 2 * OKRAJ;
+    const r = (nat.w <= aw && nat.h <= ah) ? nat : zvetsi(aw, ah, nat.w);
+    if (r) return { rezim: 'stred', w: r.w, h: r.h, left: (vw - r.w) / 2, top: (vh - r.h) / 2 };
+    return { rezim: 'cela', w: vw, h: vh, left: 0, top: 0 };
+}
+
+class StBublina {
+    constructor(tlacitko, sirka, opts) {
+        this.tl = tlacitko; this.opts = opts || {};
+        const d = this.okno = document.createElement('div'); d.className = 'st-bub'; if (sirka) d.dataset.sirka = sirka;
+        d.innerHTML = '<div class="st-bub-s"></div><button type="button" class="st-t st-zavr st-bub-z" title="Zavřít">×</button><div class="st-bub-o"></div>';
+        document.body.appendChild(d);
+        this.obsah = d.querySelector('.st-bub-o'); this.sipka = d.querySelector('.st-bub-s'); this.zavrit = d.querySelector('.st-bub-z');
+        if (!StBublina.zavesa) { const z = document.createElement('div'); z.id = 'st-zavesa'; document.body.appendChild(z); StBublina.zavesa = z; }
+        this.zavesa = StBublina.zavesa;
+        this.otevrena = false; this.odpojena = false; this.naplanovano = false;
+        this.zavrit.addEventListener('click', () => this.zavri());
+        window.addEventListener('resize', () => this.prepocitej());
+        window.addEventListener('scroll', () => this.prepocitej(), { passive: true });
+        StBublina.vse.push(this);
+        if (!StBublina.g) {
+            StBublina.g = true;
+            document.addEventListener('mousedown', e => {           // klik mimo poslední bublinu ji zavře
+                const p = StBublina.poradi; if (!p.length) return;
+                const b = p[p.length - 1];
+                if (b.okno.contains(e.target) || b.tl.contains(e.target)) return;
+                b.zavri();
+            }, true);
+            document.addEventListener('keydown', e => {
+                if (e.key === 'Escape') { const o = StBublina.vse.filter(x => x.otevrena); if (o.length) o[o.length - 1].zavri(); }
+            });
+        }
+    }
+    vyska(sirka) {
+        const o = this.okno; o.style.width = sirka + 'px'; o.style.height = 'auto'; o.style.maxHeight = 'none';
+        return Math.ceil(o.getBoundingClientRect().height);
+    }
+    zobraz() {
+        const o = this.okno, vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight, b = this.tl.getBoundingClientRect();
+        if (b.width === 0 || b.bottom <= 0 || b.top >= vh || b.right <= 0 || b.left >= vw) { this.zavri(); return; }
+        const posuv = this.obsah.scrollTop;
+        o.style.visibility = 'hidden'; o.style.display = 'flex'; o.classList.remove('cela'); o.style.left = '0px'; o.style.top = '0px';
+        const ds = parseFloat(o.dataset.sirka);
+        const u = stRozhodni(b, vw, vh, s => this.vyska(s), ds > 0 ? { w: ds, h: 0 } : null);
+        o.classList.toggle('cela', u.rezim === 'cela');
+        o.style.width = u.w + 'px'; o.style.height = u.h + 'px'; o.style.left = u.left + 'px'; o.style.top = u.top + 'px';
+        const kot = u.rezim === 'kotvene'; this.odpojena = !kot;
+        this.sipka.style.display = kot ? 'block' : 'none';
+        this.zavesa.style.display = StBublina.vse.some(x => (x === this ? !kot : (x.otevrena && x.odpojena))) ? 'block' : 'none';
+        if (kot) {
+            const sp = this.sipka; sp.className = 'st-bub-s ' + u.strana;
+            sp.style.left = sp.style.right = sp.style.top = sp.style.bottom = 'auto';
+            if (u.strana === 'dole') { sp.style.top = '-8px'; sp.style.left = (u.sipka - 8) + 'px'; }
+            if (u.strana === 'nahore') { sp.style.bottom = '-8px'; sp.style.left = (u.sipka - 8) + 'px'; }
+            if (u.strana === 'vpravo') { sp.style.left = '-8px'; sp.style.top = (u.sipka - 8) + 'px'; }
+            if (u.strana === 'vlevo') { sp.style.right = '-8px'; sp.style.top = (u.sipka - 8) + 'px'; }
+        }
+        o.style.zIndex = String(2000 + StBublina.vse.filter(x => x.otevrena).length);
+        o.style.visibility = 'visible'; this.obsah.scrollTop = posuv;
+    }
+    otevri() {
+        StBublina.vse.forEach(x => { if (x !== this && x.opts.exkluzivni && this.opts.exkluzivni) x.zavri(); });
+        this.otevrena = true; StBublina.poradi = StBublina.poradi.filter(x => x !== this); StBublina.poradi.push(this); this.zobraz();
+    }
+    zavri() {
+        this.otevrena = false; this.odpojena = false; this.okno.style.display = 'none';
+        StBublina.poradi = StBublina.poradi.filter(x => x !== this);
+        if (!StBublina.vse.some(x => x.otevrena && x.odpojena)) this.zavesa.style.display = 'none';
+        if (this.opts.priZavreni) this.opts.priZavreni();
+    }
+    prepocitej() {
+        if (!this.otevrena || this.naplanovano) return; this.naplanovano = true;
+        requestAnimationFrame(() => { this.naplanovano = false; if (this.otevrena) this.zobraz(); });
+    }
+    prepni() { if (!this.otevrena) this.otevri(); else if (!this.odpojena) this.zavri(); }
+    odstran() { this.zavri(); this.okno.remove(); StBublina.vse = StBublina.vse.filter(x => x !== this); }
+}
+StBublina.vse = []; StBublina.poradi = [];
+
+/* ---------- KNIHOVNA REGEXŮ (název, vzor, příznaky, popis) ---------- */
+const VELKA = 'A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ';
+const RX_KNIHOVNA = [
+    { n: 'Prázdné buňky', re: '^$', fl: '', pop: 'Najde buňky bez obsahu. Přes − získáte jen vyplněné řádky, přes + zjistíte, kde data chybí.' },
+    { n: 'Neprázdné buňky', re: '.+', fl: '', pop: 'Najde buňky, které mají aspoň jeden znak. Rychlé odfiltrování nevyplněných řádků.' },
+    { n: 'Jen číslice', re: '^\\d+$', fl: '', pop: 'Celá buňka je tvořená pouze číslicemi (identifikátory, kódy, roky). Hodnoty s čárkou či písmeny nevyhoví.' },
+    { n: 'Číslo (i desetinné)', re: '^-?\\d+([.,]\\d+)?$', fl: '', pop: 'Celé nebo desetinné číslo se znaménkem; desetinný oddělovač tečka i čárka. Hodí se k nalezení buněk, které nejsou čitelné jako číslo (použijte −).' },
+    { n: 'Obsahuje číslici', re: '\\d', fl: '', pop: 'V buňce je kdekoli aspoň jedna číslice. Typicky k nalezení názvů s číslováním nebo chybně zapsaných textů.' },
+    { n: 'Bez číslic', re: '^\\D*$', fl: '', pop: 'Buňka neobsahuje žádnou číslici (čistě textové hodnoty).' },
+    { n: 'Začíná velkým písmenem', re: '^[' + VELKA + ']', fl: '', pop: 'První znak je velké písmeno (včetně české diakritiky). Rozlišuje velikost písmen. Najde správně napsaná vlastní jména; přes − najdete názvy s malým začátkem.' },
+    { n: 'Jen velká písmena', re: '^[' + VELKA + '\\s]+$', fl: '', pop: 'Celá buňka je psaná velkými písmeny (zkratky, názvy KAPITÁLKAMI). Rozlišuje velikost písmen.' },
+    { n: 'Jedno slovo', re: '^\\S+$', fl: '', pop: 'Buňka neobsahuje mezeru: jediné slovo či kód.' },
+    { n: 'Dvě a více slov', re: '\\S+\\s+\\S+', fl: '', pop: 'Buňka obsahuje aspoň dvě slova oddělená mezerou, třeba binomická jména nebo víceslovné názvy.' },
+    { n: 'Delší než 20 znaků', re: '^[\\s\\S]{21,}$', fl: '', pop: 'Dlouhé texty (poznámky, popisy). Číslo v {21,} lze přepsat ve vlastním vzoru.' },
+    { n: 'Mezera na kraji', re: '^\\s|\\s$', fl: '', pop: 'Buňka začíná nebo končí mezerou. Užitečné při čištění dat, protože takové hodnoty se jinak tváří jako duplicity.' },
+    { n: 'Dvojitá mezera', re: '\\s{2,}', fl: '', pop: 'V textu jsou dvě a více mezer za sebou, což je častá překlepová chyba.' },
+    { n: 'Datum d.m.rrrr', re: '^\\d{1,2}\\.\\s?\\d{1,2}\\.\\s?\\d{4}$', fl: '', pop: 'České datum, například 20.9.2016 nebo 5. 11. 2024. Přes − najdete hodnoty, které datum nejsou.' },
+    { n: 'Datum rrrr-mm-dd', re: '^\\d{4}-\\d{2}-\\d{2}', fl: '', pop: 'Datum ve formátu ISO (2016-09-20), případně s časem za ním.' },
+    { n: 'Rok 1900–2099', re: '\\b(19|20)\\d{2}\\b', fl: '', pop: 'Najde buňky obsahující čtyřciferný rok 19xx nebo 20xx, i když je uprostřed textu.' },
+    { n: 'E-mail', re: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$', fl: '', pop: 'Jednoduchá kontrola tvaru e-mailové adresy (něco@něco.něco).' },
+    { n: 'Webová adresa', re: '^https?://', fl: 'i', pop: 'Buňka začíná http:// nebo https://. Odkazy a zdroje.' },
+    { n: 'Telefon (CZ)', re: '^(\\+420\\s?)?\\d{3}\\s?\\d{3}\\s?\\d{3}$', fl: '', pop: 'České devítimístné číslo, volitelně s předvolbou +420 a mezerami po trojicích.' },
+    { n: 'PSČ', re: '^\\d{3}\\s?\\d{2}$', fl: '', pop: 'Poštovní směrovací číslo: pět číslic, volitelně s mezerou za třetí.' },
+    { n: 'Text v závorce', re: '\\([^)]*\\)', fl: '', pop: 'V buňce je kdekoli text v kulatých závorkách (upřesnění, poznámka).' },
+    { n: 'Obsahuje diakritiku', re: '[áčďéěíňóřšťúůýž]', fl: 'i', pop: 'V textu je aspoň jedno písmeno s českou diakritikou. Přes − získáte jen hodnoty bez diakritiky.' },
+    { n: 'Více hodnot v buňce', re: '[,;]', fl: '', pop: 'Buňka obsahuje čárku nebo středník, tedy nejspíš několik hodnot v jedné buňce.' }
+];
+const RX_NAPOVEDA = '<b>Vlastní vzor</b> (regulární výraz) se hledá kdekoli v textu buňky. Výchozí je nerozlišování velikosti písmen. ' +
+    'Chcete-li jiné příznaky, zapište <code>/vzor/příznaky</code>, třeba <code>/^abc/</code> (rozlišuje velikost). ' +
+    'Základy: <code>^</code> začátek, <code>$</code> konec, <code>.</code> libovolný znak, <code>\\d</code> číslice, <code>\\w</code> písmeno/číslice, <code>\\s</code> mezera, ' +
+    '<code>*</code> 0×a více, <code>+</code> 1×a více, <code>?</code> nepovinné, <code>{2,5}</code> 2 až 5×, <code>[abc]</code> jeden ze znaků, <code>[^abc]</code> jiný než tyto, ' +
+    '<code>(a|b)</code> a nebo b. Příklady: <code>^A.*e$</code> začíná A a končí e; <code>\\d{4}</code> čtyři číslice za sebou. ' +
+    'Tlačítko + zobrazí řádky, které vzoru vyhovují, tlačítko − je vyloučí.';
+
+/* ---------- NÁVOD ---------- */
+function navodHtml() {
+    return '<div class="st-doc"><div class="st-doc-h">Návod k tabulce</div>' +
+    '<h4>Řazení</h4><p>Klik na záhlaví seřadí sloupec vzestupně, další klik sestupně. Čísla se řadí číselně, data podle data, prázdné buňky jsou vždy na konci. Záhlaví zůstává při posouvání nahoře.</p>' +
+    '<h4>Vyhledávání</h4><ul><li>Text v poli se hledá průběžně ve sloupci zvoleném v rozbalovacím seznamu (<i>Celá tabulka</i> = všechny sloupce). Našeptávač nabízí existující hodnoty, ✕ pole vymaže.</li>' +
+    '<li>Záhlaví sloupce, ve kterém právě hledáte, se podbarví žlutě. Vpravo vidíte počet nalezených řádků.</li></ul>' +
+    '<h4>Rozbalovací seznam sloupců</h4><p>Klik na název vybere sloupec. V řádku každého sloupce jsou tlačítka (stejné pořadí u všech sloupců):</p><ul>' +
+    '<li><span class="k" style="background:hsl(100,50%,63%);color:#fff">+</span> zobrazit hodnoty shodující se s textem z pole (zužuje výběr, zeleně)</li>' +
+    '<li><span class="k" style="background:hsl(0,100%,70%);color:#fff">−</span> vyloučit hodnoty shodující se s textem (červeně)</li>' +
+    '<li><span class="k" style="background:hsl(210,100%,90%)">U</span> jen unikátní hodnoty: ve sloupci ponechá první řádek pro každou hodnotu (modře). Který řádek zůstane, určuje aktuální řazení, takže si tabulku nejdřív seřaďte. Působí až na řádky, které prošly ostatními pravidly.</li>' +
+    '<li><span class="k" style="background:hsl(280,100%,93%)">R</span> regulární výraz: knihovna hotových vzorů nebo vlastní vzor. U každého je + (zobrazit), − (vyloučit) a ? (co vzor dělá).</li>' +
+    '<li><span class="k" style="background:hsl(100,100%,85%)">|&lt;-&gt;|</span> přepínač rozsahu (jen sloupce s čísly a daty). Je-li zapnutý, + a − pracují s rozsahem místo textu.</li></ul>' +
+    '<h4>Rozsah</h4><p>Do pole napište <code>10 - 20</code>, <code>10 &lt; 20</code> nebo <code>20 &gt; 10</code> (mezery kolem znaku jsou povinné; pořadí hodnot je jedno) nebo jednostranně <code>&lt; 20.9.2016</code> (do včetně) či <code>&gt; 20.9.2016</code> (od včetně). Data pište jako <code>d.m.rrrr</code>. Zapnutý rozsah + vybere hodnoty v rozsahu, − je vyloučí.</p>' +
+    '<h4>Položky výběru</h4><p>Každé + , − , U nebo R přidá barevnou položku vedle seznamu a vyčistí pole. Položky se kombinují: řádek musí vyhovět všem zeleným a nesmí vyhovět žádné červené. Křížek × položku odebere. Záhlaví sloupce má podle položky zelené, červené nebo modré pozadí.</p>' +
+    '<h4>Součet Σ</h4><p>U položky výběru, která odkazuje na sloupec s čísly, se objeví tlačítko Σ. Ukáže součet sloupce přes celý výběr (nejen přes zobrazenou stránku). Po odebrání položky tlačítko zmizí.</p>' +
+    '<h4>Stránkování</h4><ul><li>Stránka má tolik řádků a sloupců, kolik se vejde do okna; vedle ní se drží sousední stránky, takže funguje i posuvník.</li>' +
+    '<li>Vpravo dole: <b>▲ ▼</b> předchozí a další stránka řádků, <b>◀ ▶</b> sloupce vlevo a vpravo (jen když tabulka je širší než okno), tlačítko <b>n / celkem</b> otevře výběr stránek. Řádky oken tabulky jsou odděleny znakem |.</li>' +
+    '<li>Přeskok stránky tabulku zprůhlední, načte a zase zobrazí. Stránkování se vypíná volbou <code>strankovani:false</code>.</li></ul>' +
+    '<h4>Buňky a data</h4><ul><li>Klik do buňky rozbalí dlouhý text.</li>' +
+    '<li>Data lze vzít z HTML tabulky, z JSONu (<code>data:{hlavicky:[...], radky:[[...]]}</code>) nebo z CSV (<code>csv:"text"</code> nebo <code>csvUrl:"soubor.csv"</code>; první řádek záhlaví, oddělovač <code>;</code>, jiný přes <code>oddelovac</code>).</li></ul></div>';
+}
+
+/* ---------- převody hodnot ---------- */
+function cislo(s) {
+    s = s.replace(/[\s\u00a0]/g, '').replace(',', '.');
+    if (s === '' || !/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s)) return NaN;
+    return parseFloat(s);
+}
+function datum(s) {
+    let m = s.match(/^(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})$/);
+    if (m) return Date.UTC(+m[3], +m[2] - 1, +m[1]);
+    m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3]);
+    return NaN;
+}
+
+/* ---------- STYLY (vloží se samy, tabulka žádné nepotřebuje) ---------- */
+const CSS = `
+.st-wrap{position:relative;overflow-anchor:none}
+/* vyhledávací panel */
+.st-search{position:relative;display:flex;flex-wrap:wrap;gap:6px;margin-bottom:-1px;padding-left:5px;align-items:center}
+.st-inw{position:relative;flex-grow:1;max-width:200px}
+.st-in{min-width:200px;width:100%;padding:6px 17px 6px 7px;box-sizing:border-box;border:2px solid #b4bac0;border-radius:6px 6px 0 0;font-size:13px}
+.st-in.st-chyba{border-color:#e03a3a}
+.st-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);border:none;background:transparent;cursor:pointer;font-weight:bold;color:#999;display:none;width:auto;padding:0 2px;font-size:13px}
+.st-clear:hover{color:#333}
+.st-ac{position:absolute;top:100%;left:0;right:0;background:#fff;border:1px solid #ccc;border-top:none;z-index:1000;max-height:300px;overflow-y:auto;box-shadow:0 4px 6px rgba(0,0,0,.1);margin:0;padding:0;list-style:none}
+.st-ac li{padding:5px 7px;cursor:pointer;font-size:13px}
+.st-ac li:hover{background:#f0f0f0}
+.st-pocet{font-size:12px;color:#555;white-space:nowrap}
+.st-chips{display:inline-flex;flex-wrap:wrap;gap:4px 10px;align-items:center}
+.st-chipbox{display:inline-flex;align-items:center;gap:3px}
+.st-chip{font-size:13px;font-weight:600;white-space:nowrap}
+.st-chip.p{color:#0a8a3a}.st-chip.m{color:#c0262d}.st-chip.u{color:#1a4fa0}.st-msg{padding:8px;font-size:14px;color:#444}
+.st-sum{font-size:13px;font-weight:600;color:#1a4fa0;white-space:nowrap}
+
+/* vlastní select (nativní select nemůže obsahovat tlačítka) */
+.st-sel{position:relative;display:inline-block}
+.st-sel-btn{border:2px solid #b4bac0;border-radius:6px 6px 0 0;padding:6px 22px 6px 7px;background:#fff;font-size:13px;cursor:pointer;min-width:130px;text-align:left;position:relative;color:#111;box-sizing:border-box}
+.st-sel-btn::after{content:'▾';position:absolute;right:7px;top:50%;transform:translateY(-50%);color:#666}
+.st-sel-list{display:none;position:absolute;left:0;top:100%;min-width:100%;background:#fff;border:1px solid #ccc;z-index:1100;max-height:330px;overflow:auto;box-shadow:0 4px 8px rgba(0,0,0,.15);white-space:nowrap}
+.st-sel.open .st-sel-list{display:block}
+.st-tbl{display:table;width:100%}
+.st-opt{display:table-row;cursor:pointer;font-size:13px}
+.st-opt>div{display:table-cell;vertical-align:middle;padding:2px 3px;text-align:center}
+.st-opt>.st-opt-t{text-align:left;padding:2px 14px 2px 8px}
+.st-opt:hover>div{background:#f0f0f0}
+.st-opt.sel .st-opt-t{font-weight:700}
+
+/* tlačítka (styl ze souboru tlacitko.html) */
+.st-t{position:relative;height:auto;min-height:30px;width:auto;margin:0;padding:5px 10px;cursor:pointer;user-select:none;box-sizing:border-box;border-radius:5px;border:none;
+  box-shadow:-1px -1px 3px #fafafa7a,1px 1px 3px #0606067a,inset 7px 7px 12px #fafafa17,inset -3px -7px 9px #06060621,inset 7px 13px 13px #fafafa14,inset -1px -1px 1px #06060652,inset 1px 1px 1px #fafafa4a;
+  color:#454545;font-weight:bold;font-size:13px;transition:box-shadow .1s,background .1s;flex:none}
+.st-t:hover{box-shadow:inset 7px 7px 12px #0000001a,inset -3px -7px 9px #ffffff12,inset -7px -13px 13px #ffffff08,inset -1px -1px 1px #ffffffc7,inset 1px 1px 1px #0606065c}
+.st-t:active{box-shadow:inset 7px 7px 17px #0000002b,inset -3px -7px 9px #ffffff12,inset -7px -13px 13px #ffffff08,inset -1px -1px 1px #ffffffc7,inset 2px 2px 3px #06060663}
+.st-t.st-minus{min-height:auto;top:0;padding:2px 7.3px 6px;color:#fff;font-size:35px;line-height:18px;background:hsl(0,100%,70%)}
+.st-t.st-plus{min-height:auto;top:0;padding:2px 4.5px 6px;color:#fff;font-size:30px;line-height:18px;background:hsl(100,50%,63%)}
+.st-t.st-zavr{top:0;width:26px;height:26px;min-height:auto;padding:0 0 4.5px;color:#b19090;font-size:35px;line-height:18px;background:hsl(0,100%,90%)}
+.st-t.st-nast{top:0;width:26px;height:26px;min-height:auto;padding:0;font-size:18px;line-height:18px;background:hsl(150,100%,95%)}
+.st-t.st-u{background:hsl(210,100%,90%);font-size:14px}
+.st-t.st-r{background:hsl(280,100%,93%);font-size:14px}
+.st-t.st-help{background:hsl(60,100%,80%);font-size:16px}
+.st-t.st-rozsah{top:0;height:26px;min-height:auto;padding:0 6px;font-size:12px;line-height:26px;background:hsl(100,100%,85%);white-space:nowrap}
+.st-vybr:hover{box-shadow:1px -1px 1px #00000045,-1px 1px 1px #00000045,1px 1px 1px #00000045,-1px -1px 1px #00000045,inset -1px -1px 1px #fff,inset 1px 1px 1px #fff}
+.st-vybr.st-stisk{box-shadow:-2px -2px 9px #06060600,2px 2px 9px #fff0,inset 7px 7px 12px #0000001a,inset -3px -7px 9px #ffffff12,inset -7px -13px 13px #ffffff08,inset -1px -1px 1px #ffffffc7,inset 1px 1px 1px #0606065c}
+.st-vybr{box-shadow:1px -1px 1px #0000001a,-1px 1px 1px #0000001a,1px 1px 1px #0000001a,3px 3px 10px #06060614,-3px -3px 10px #06060614,-1px -1px 1px #0000001a,inset -2px -2px 7px #fdf9f9,inset 2px 2px 7px #fdf9f9,inset -1px -1px 1px #fff,inset 1px 1px 1px #fff}
+
+/* tabulka (styl ze souboru tabulka_vyhledavani.html) */
+.st-wrap table.st-tab{border-collapse:collapse;width:100%;background:#fff;border:2px solid #b4bac0;margin:0;position:relative}
+.st-tab.st-fix{table-layout:fixed}
+.st-tab th,.st-tab td{padding:6px 5px;text-align:left;border-bottom:1px solid #ddd;border-right:1px solid #b4bac0;color:hsl(0,0%,12%);font-size:15px;max-width:300px}
+.st-tab.st-fix td{overflow:hidden}
+.st-cc{width:auto;height:auto;max-height:40px;overflow:hidden}
+.st-cc.st-sc{width:100%;max-height:150px;overflow-y:auto;overflow-x:hidden;overflow-wrap:break-word;word-break:break-word;padding-right:5px;box-sizing:border-box}
+.st-tab th{cursor:pointer;user-select:none;position:sticky;top:0;z-index:2;color:#444;background:#e9e9ed;font-weight:600;font-size:14px;padding:11px 30px 7px 3px;box-sizing:border-box;text-align:center;border:0;box-shadow:inset 0 0 0 1px #b4bac0}
+.st-tab th:hover{background:#dedede}
+.st-tab th::after{content:'';position:absolute;right:12px;top:50%;transform:translateY(-50%);font-size:.8em;opacity:.6}
+.st-tab th.asc::after{content:'▲';opacity:1}
+.st-tab th.desc::after{content:'▼';opacity:1}
+.st-tab th.ozn{background:#fff;color:#0f172a;box-shadow:inset 0 0 0 1px #9da2a8}
+.st-tab th.hled{background:#fff1b8}
+.st-tab th.hled-p{background:#d6f1dc}
+.st-tab th.hled-m{background:#f7d8d8}
+.st-tab th.hled-u{background:#d9e6fa}
+.st-tab tbody tr.sd{background:#f2f2f2}
+.st-tab tr.st-sp td{padding:0;border:0;background:transparent}
+.st-tab tr.st-sp{background:transparent}
+.st-tab tr.st-nic td{text-align:center;color:#777;padding:18px}
+
+/* bublina (port funkce Bublina z klima_agro.html) a obsah nápovědy / regex */
+.st-bub{position:fixed;display:none;flex-direction:column;background:#fff;border:1px solid #9aa5a0;border-radius:8px;box-shadow:rgba(0,0,0,.2) 0 0 300px,rgba(0,0,0,.1) 0 0 30px;z-index:2000;box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
+.st-bub.cela{border-radius:0}
+.st-bub-o{overflow-y:auto;flex:1;font-size:14px;color:#222;line-height:1.35}
+.st-bub-s{position:absolute;width:14px;height:14px;background:#fff;border:1px solid #9aa5a0;transform:rotate(45deg);display:none}
+.st-bub-s.dole{border-right:none;border-bottom:none}
+.st-bub-s.nahore{border-left:none;border-top:none}
+.st-bub-s.vpravo{border-top:none;border-right:none}
+.st-bub-s.vlevo{border-left:none;border-bottom:none}
+.st-t.st-bub-z{position:absolute;right:4px;top:3px;z-index:2}
+#st-zavesa{display:none;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:1999}
+.st-doc{padding:34px 14px 12px}
+.st-doc-h{font-weight:bold;font-size:15px;margin:-22px 28px 8px 0}
+.st-doc h4{margin:12px 0 3px;font-size:14px;color:#0b5a3a}
+.st-doc p,.st-doc ul{margin:3px 0}
+.st-doc ul{padding-left:18px}
+.st-doc code,.st-rx code{background:#f1f1f1;border-radius:3px;padding:0 4px;font-size:12.5px;word-break:break-all}
+.st-doc .k{display:inline-block;min-width:18px;text-align:center;border-radius:4px;padding:0 4px;font-weight:bold;font-size:12px}
+.st-rx-list{display:flex;flex-wrap:wrap;gap:6px}
+.st-rx{flex:1 1 240px;border:1px solid #ccd3cf;border-radius:6px;padding:5px 7px;display:flex;flex-wrap:wrap;gap:4px 6px;align-items:center;justify-content:space-between;background:#fafcfb}
+.st-rx-t{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 120px}
+.st-rx-t b{font-size:13px}
+.st-rx-b{display:inline-flex;gap:4px;align-items:center}
+.st-rx-h{flex:1 0 100%;font-size:12.5px;color:#444;background:#fffbe0;border-radius:4px;padding:4px 6px;display:none}
+.st-rx-cust{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:10px;padding-top:8px;border-top:1px solid #ddd}
+.st-rx-in{flex:1 1 200px;min-width:160px;padding:5px 7px;border:2px solid #b4bac0;border-radius:6px;font:13px monospace;box-sizing:border-box}
+.st-rx-in.st-chyba{border-color:#e03a3a}
+.st-rx-err{color:#c0262d;font-size:12.5px;width:100%;display:none}
+
+/* stránkování (styl ze souboru mrizka_webu.html) */
+#st-nav{position:fixed;bottom:10px;right:10px;z-index:1000;display:none;gap:10px;align-items:center;padding:4px 8px;border-radius:20px;backdrop-filter:blur(5px)}
+.st-nb{background:#0679ec;color:#fff;border:1px solid #3333335e;padding:4px 7px;border-radius:30px;cursor:pointer;font-family:open sans,sans-serif;font-size:19px;font-weight:bold;
+  transition:box-shadow .3s,border .3s,text-shadow .3s,background .3s,transform .3s;box-shadow:0 4px 15px rgba(0,0,0,.7);text-shadow:0 1px 3px #000000b5}
+.st-nb:hover{background:#245382}
+.st-nb:active{transform:scale(.95)}
+#st-bstr{background:#16a085;min-width:75px;text-align:center}
+#st-bstr:hover{background:#0b7760;text-shadow:0 1px 2px #0000006b;border:1px solid #3333331c;box-shadow:0 2px 7px rgba(0,0,0,.65)}
+#st-menu{position:fixed;bottom:46px;box-sizing:border-box;padding:8px;border-radius:20px;display:flex;flex-wrap:wrap;align-content:flex-start;justify-content:flex-end;gap:7px;width:max-content;max-width:calc(100vw - 20px);overflow-y:auto;z-index:1001;backdrop-filter:blur(5px)}
+.st-grp{display:inline-flex;flex-wrap:wrap;gap:7px;align-items:center}
+.st-sep{color:#777;font-size:28px;line-height:1;margin:0 3px;user-select:none}
+#st-menu.skryt{display:none}
+.st-pn{border:1px solid #3333335e;width:40px;height:40px;min-width:40px;border-radius:30px;cursor:pointer;font-family:open sans,sans-serif;font-size:16px;font-weight:bold;color:#ececec;
+  display:flex;align-items:center;justify-content:center;transition:all .15s;box-shadow:0 4px 15px rgba(0,0,0,.26);text-shadow:0 1px 2px #000000f2;background:#16a085;padding:0}
+.st-pn:hover{color:#fff;background:#0b7760;text-shadow:0 1px 2px #0000006b;box-shadow:0 2px 7px rgba(0,0,0,.17)}
+.st-pn.aktivni{background:#f57b2a;color:#fff;border-color:#e67e22;transform:scale(1.08)}
+`;
+function vlozCSS() {
+    if (document.getElementById('st-styly')) return;
+    const s = document.createElement('style');
+    s.id = 'st-styly'; s.textContent = CSS;
+    document.head.appendChild(s);
+}
+
+/* ---------- pomocné tvůrce prvků ---------- */
+function tlac(trida, text, title) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'st-t ' + trida; b.textContent = text;
+    if (title) b.title = title;
+    return b;
+}
+
+/* ============================================================
+   VLASTNÍ SELECT (samostatná funkce)
+   Chová se jako nativní select (hodnota, změna, klávesy ↑ ↓ Esc),
+   ale u každé položky může mít tlačítka (akce(polozka) → pole prvků).
+   polozky: [{v:'all'|'0'|'1'…, t:'text'}]
+   ============================================================ */
+function vlastniSelect(cfg) {
+    const el = document.createElement('div'); el.className = 'st-sel';
+    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'st-sel-btn';
+    const list = document.createElement('div'); list.className = 'st-sel-list';
+    el.append(btn, list);
+    let items = cfg.polozky, val = String(cfg.hodnota);
+
+    const popisek = () => { const p = items.find(x => String(x.v) === val); btn.textContent = p ? p.t : ''; };
+    const sestav = () => {
+        list.textContent = '';
+        const tb = document.createElement('div'); tb.className = 'st-tbl';
+        items.forEach(p => {
+            const r = document.createElement('div'); r.className = 'st-opt' + (String(p.v) === val ? ' sel' : ''); r.dataset.v = p.v;
+            const t = document.createElement('div'); t.className = 'st-opt-t'; t.textContent = p.t; r.appendChild(t);
+            (cfg.akce ? cfg.akce(p) : []).forEach(b => {          // pevné sloupce: +, −, U, R, rozsah (prázdná buňka = null)
+                const a = document.createElement('div'); a.className = 'st-opt-a'; if (b) a.appendChild(b); r.appendChild(a);
+            });
+            tb.appendChild(r);
+        });
+        list.appendChild(tb);
+    };
+    const otevri = () => { sestav(); el.classList.add('open'); };
+    const zavri = () => el.classList.remove('open');
+    const nastav = (v, tise) => { val = String(v); popisek(); if (!tise && cfg.naZmenu) cfg.naZmenu(val); };
+
+    btn.addEventListener('click', () => el.classList.contains('open') ? zavri() : otevri());
+    list.addEventListener('click', e => {
+        if (e.target.closest('.st-opt-a')) return;
+        const r = e.target.closest('.st-opt'); if (!r) return;
+        nastav(r.dataset.v); zavri();
+    });
+    btn.addEventListener('keydown', e => {
+        if (e.key === 'Escape') { zavri(); return; }
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+        e.preventDefault();
+        const i = items.findIndex(x => String(x.v) === val);
+        const n = clamp(i + (e.key === 'ArrowDown' ? 1 : -1), 0, items.length - 1);
+        nastav(items[n].v); if (el.classList.contains('open')) sestav();
+    });
+    document.addEventListener('click', e => { if (!el.contains(e.target)) zavri(); }, cfg.signal ? { signal: cfg.signal } : undefined);
+
+    popisek();
+    return {
+        el, btn, zavri,
+        get value() { return val; },
+        set(v) { nastav(v, true); },
+        setItems(it) { items = it; popisek(); }
+    };
+}
+
+/* ============================================================
+   SMART TABLE
+   ============================================================ */
+class SmartTable {
+    constructor(tableId, opt) {
+        const table = document.getElementById(tableId);
+        const zdroj = opt && (opt.data || opt.csv != null || opt.csvUrl);
+        if (!table || (!zdroj && !(table.tHead && table.tBodies[0]))) { console.error('SmartTable: chybí tabulka s thead/tbody: ' + tableId); return; }
+        const reg = (window.smartTableInstances = window.smartTableInstances || {});
+        if (reg[tableId]) {
+            if (reg[tableId].table === table) return reg[tableId];   // už inicializováno
+            reg[tableId].destroy();
+        }
+        reg[tableId] = this;
+
+        this.id = tableId; this.table = table;
+        this.opt = Object.assign({ strankovani: true, soused: 1, prodleva: 250, oddelovac: ';' }, opt || {});
+        this.paging = !!this.opt.strankovani;
+        this.ac = new AbortController();
+        this.sig = { signal: this.ac.signal };
+
+        // stav
+        this.chips = []; this.rozsah = {}; this.sigOtev = new Set();
+        this.pole = -1; this.smer = []; this.T = null; this.K = {}; this.typy = {}; this.uniq = {};
+        this.avgH = 34; this.R = 20; this.RP = 1; this.CP = 1; this.pr = 0; this.pc = 0;
+        this.skup = [[0, 1]]; this.colX = [0]; this.W = [];
+        this._c0 = -1; this._c1 = -1;
+
+        vlozCSS();
+        if (this.opt.csv != null || this.opt.csvUrl) {          // CSV se načítá postupně, s procenty
+            this.msg = document.createElement('div'); this.msg.className = 'st-msg';
+            table.parentNode.insertBefore(this.msg, table);
+            this.hotovo = this._zCsv().then(() => { this.msg.remove(); this._start(); })
+                .catch(e => { console.error('SmartTable CSV:', e); this.msg.textContent = 'Chyba načtení CSV: ' + e.message; });
+        } else { this._nactiData(); this._start(); }
+    }
+
+    _start() { this._postavDom(); this._init(); }
+
+    destroy() {
+        this.ac.abort();
+        [this.helpBub, this.rxBub, this.popBub].forEach(b => b && b.odstran());
+        if (SmartTable._akt === this) SmartTable._akt = null;
+        SmartTable._navAkt();
+    }
+
+    /* ---------- načtení tabulky do paměti ---------- */
+    _nactiData() {
+        const t = this.table, o = this.opt;
+        if (o.data && o.data.radky) {                             // JSON
+            if (!o.data.hlavicky) this.hl = Array.from(t.tHead.rows[0].cells);
+            this._dataZ(o.data.hlavicky || null, o.data.radky, !!o.data.html);
+            return;
+        }
+        this.hl = Array.from(t.tHead.rows[0].cells);              // HTML tabulka
+        this.C = this.hl.length;
+        const rs = t.tBodies[0].rows, n = rs.length, D = new Array(n), C = this.C;
+        for (let i = 0; i < n; i++) {
+            const cs = rs[i].cells, a = new Array(C);
+            for (let c = 0; c < C; c++) a[c] = cs[c] ? cs[c].innerHTML.trim() : '';
+            D[i] = a;
+        }
+        t.tBodies[0].textContent = '';     // původní řádky z DOMu pryč (uvolní paměť)
+        this._nastavD(D);
+    }
+
+    _nastavD(D) {
+        this.D = D; this.N = D.length;
+        this.smer = Array(this.C).fill(true);
+        this.order = Array.from({ length: this.N }, (_, i) => i);
+        this.vis = this.order;
+    }
+
+    // hlavicky = pole názvů (vytvoří thead) nebo null (použije se existující); hodnoty se berou jako text, pokud není html
+    _dataZ(hlavicky, radky, html) {
+        const t = this.table;
+        if (hlavicky) {
+            const th = t.tHead || t.createTHead(); th.textContent = '';
+            const tr = th.insertRow();
+            hlavicky.forEach(h => { const c = document.createElement('th'); c.textContent = h; tr.appendChild(c); });
+            this.hl = Array.from(tr.cells);
+        }
+        const C = this.C = this.hl.length, n = radky.length, D = new Array(n), ek = /[&<>]/;
+        for (let i = 0; i < n; i++) {
+            const r = radky[i], a = new Array(C);
+            for (let c = 0; c < C; c++) { const v = r[c] == null ? '' : String(r[c]); a[c] = (!html && ek.test(v)) ? esc(v) : v; }
+            D[i] = a;
+        }
+        this._nastavD(D);
+    }
+
+    async _zCsv() {
+        const msg = this.msg; let text = this.opt.csv;
+        if (text == null) {
+            msg.textContent = 'Stahuji CSV…';
+            const r = await fetch(this.opt.csvUrl);
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const tot = +r.headers.get('Content-Length') || 0;
+            if (r.body && tot) {
+                const rd = r.body.getReader(), parts = []; let got = 0;
+                for (;;) {
+                    const { done, value } = await rd.read(); if (done) break;
+                    parts.push(value); got += value.length;
+                    msg.textContent = 'Stahuji CSV… ' + Math.min(99, Math.round(got / tot * 100)) + ' %';
+                }
+                text = await new Blob(parts).text();
+            } else text = await r.text();
+        }
+        const rows = await parsujCsv(text, this.opt.oddelovac, p => { msg.textContent = 'Zpracovávám CSV… ' + Math.round(p * 100) + ' %'; });
+        if (!rows.length) throw new Error('prázdný soubor');
+        this._dataZ(rows.shift(), rows, false);
+    }
+
+    // texty buněk (bez HTML) – vznikají až při prvním hledání / řazení
+    _texty() {
+        if (this.T) return;
+        const tmp = document.createElement('div'), C = this.C, T = new Array(this.N);
+        for (let i = 0; i < this.N; i++) {
+            const d = this.D[i], a = new Array(C);
+            for (let c = 0; c < C; c++) {
+                const h = String(d[c] == null ? '' : d[c]);
+                if (h.indexOf('<') < 0 && h.indexOf('&') < 0) a[c] = h;
+                else { tmp.innerHTML = h; a[c] = tmp.textContent.trim(); }
+            }
+            T[i] = a;
+        }
+        this.T = T;
+    }
+
+    typ(c) {
+        if (this.typy[c]) return this.typy[c];
+        this._texty();
+        let n = 0, d = 0, s = 0, tot = 0;
+        for (let i = 0; i < this.N; i++) {
+            const x = this.T[i][c]; if (!x) continue;
+            tot++;
+            if (!isNaN(cislo(x))) n++; else if (!isNaN(datum(x))) d++; else s++;
+        }
+        const druhy = (n > 0) + (d > 0) + (s > 0);
+        let r;
+        if (tot === 0) r = 'string';
+        else if (druhy > 1) r = 'mixed';
+        else r = n ? 'numeric' : d ? 'date' : 'string';
+        return (this.typy[c] = r);
+    }
+
+    klic(c) {                                     // Float64Array pro číselné/datumové sloupce
+        const typ = this.typ(c);
+        if (typ !== 'numeric' && typ !== 'date') return null;
+        if (this.K[c]) return this.K[c];
+        const k = new Float64Array(this.N), f = typ === 'numeric' ? cislo : datum;
+        for (let i = 0; i < this.N; i++) { const s = this.T[i][c]; k[i] = s === '' ? NaN : f(s); }
+        return (this.K[c] = k);
+    }
+
+    /* ---------- DOM ---------- */
+    _postavDom() {
+        const t = this.table;
+        const wrap = this.wrap = document.createElement('div');
+        wrap.className = 'st-wrap'; wrap.id = 'wrapper-' + this.id;
+        t.parentNode.insertBefore(wrap, t);
+
+        const bar = this.search = document.createElement('div');
+        bar.className = 'st-search'; bar.id = 'search-' + this.id;
+        bar.innerHTML = '<div class="st-inw"><input type="text" class="st-in" placeholder="Vyhledat v tabulce...">' +
+            '<button type="button" class="st-clear" title="Vymazat">✕</button><ul class="st-ac"></ul></div>' +
+            '<span class="st-selhost"></span><span class="st-pocet"></span><span class="st-chips"></span>';
+        wrap.append(bar, t);
+
+        this.inp = bar.querySelector('.st-in');
+        this.clearBtn = bar.querySelector('.st-clear');
+        this.acList = bar.querySelector('.st-ac');
+        this.pocetEl = bar.querySelector('.st-pocet');
+        this.chipsEl = bar.querySelector('.st-chips');
+
+        t.classList.add('st-tab');
+        if (this.paging) {
+            t.classList.add('st-fix');
+            this.cg = document.createElement('colgroup');
+            t.insertBefore(this.cg, t.tHead);
+        }
+        this.tbody = t.tBodies[0] || t.appendChild(document.createElement('tbody'));
+        this.trh = t.tHead.rows[0];
+
+        // vlastní select se sloupci + tlačítka u každé položky
+        const polozky = [{ v: 'all', t: 'Celá tabulka' }].concat(this.hl.map((th, i) => ({ v: String(i), t: th.textContent.trim() })));
+        this.sel = vlastniSelect({
+            polozky, hodnota: 'all', signal: this.ac.signal,
+            naZmenu: v => { this.pole = v === 'all' ? -1 : +v; this._poZmenePole(); this._beh(); },
+            akce: p => this._akceRadku(p)
+        });
+        const host = bar.querySelector('.st-selhost');
+        host.appendChild(this.sel.el);
+
+        // tlačítko návodu (kniha ze souboru tlacitko → otazník) + bubliny
+        this.helpBtn = tlac('st-nast st-help', '?', 'Návod k použití tabulky');
+        host.after(this.helpBtn);
+        this.helpBub = new StBublina(this.helpBtn, 540, { exkluzivni: true });
+        this.rxBub = new StBublina(this.sel.btn, 580, { exkluzivni: true, priZavreni: () => this.popBub && this.popBub.zavri() });
+        this.popBub = new StBublina(this.helpBtn, 340, { exkluzivni: false });   // popis jednoho regexu (kotví se k tlačítku ?)
+        this.helpBtn.addEventListener('click', () => {
+            if (!this.helpBub.otevrena) this.helpBub.obsah.innerHTML = navodHtml();
+            this.helpBub.prepni();
+        });
+    }
+
+    // tlačítka v řádku vlastního selectu v pevných sloupcích: +, −, U, R, rozsah (null = prázdná buňka)
+    _akceRadku(p) {
+        const c = p.v === 'all' ? -1 : +p.v;
+        return [this._btnPM('+', c), this._btnPM('-', c),
+            c >= 0 ? this._btnU(c) : null, this._btnR(c),
+            c >= 0 && this._jeRozsah(c) ? this._btnRozsah(c) : null];
+    }
+    _jeRozsah(c) { const t = this.typ(c); return t === 'numeric' || t === 'date'; }
+
+    _vyberSloupec(c) { this.sel.set(c < 0 ? 'all' : String(c)); this.pole = c; this.sel.zavri(); this._poZmenePole(); }
+
+    _btnPM(znak, c) {
+        const plus = znak === '+';
+        const b = tlac(plus ? 'st-plus' : 'st-minus', znak, this._titulekPM(plus, c));
+        b.addEventListener('click', e => { e.stopPropagation(); this._vyberSloupec(c); this.pridejChip(c, plus ? '+' : '-'); });
+        return b;
+    }
+    _btnU(c) {
+        const b = tlac('st-nast st-u', 'U', 'výběr jen unikátních hodnot: ve sloupci ponechá první řádek pro každou hodnotu (podle aktuálního řazení)');
+        b.addEventListener('click', e => { e.stopPropagation(); this._vyberSloupec(c); this.pridejU(c); });
+        return b;
+    }
+    _btnR(c) {
+        const b = tlac('st-nast st-r', 'R', 'regulární výraz: knihovna vzorů nebo vlastní vzor');
+        b.addEventListener('click', e => { e.stopPropagation(); this._vyberSloupec(c); this._otevriRegex(c); });
+        return b;
+    }
+
+    pridejU(c) {
+        if (!this.chips.some(x => x.t === 'u' && x.c === c)) this.chips.push({ c, m: 'u', t: 'u', label: 'jen unikátní hodnoty' });
+        this._filtruj();
+    }
+
+    // bublina s knihovnou regexů a vlastním vzorem
+    _otevriRegex(c) {
+        const bub = this.rxBub, o = bub.obsah; o.textContent = ''; this.popBub.zavri();
+        const root = document.createElement('div'); root.className = 'st-doc';
+        const h = document.createElement('div'); h.className = 'st-doc-h'; h.textContent = 'Regulární výraz – ' + this._nazev(c); root.appendChild(h);
+
+        const mk = (m, re, label, pop, inp) => {                      // sada tlačítek + − ?
+            const w = document.createElement('span'); w.className = 'st-rx-b';
+            const pl = tlac('st-plus', '+', 'zobrazit hodnoty odpovídající výrazu'), mi = tlac('st-minus', '-', 'vyloučit hodnoty odpovídající výrazu'), q = tlac('st-nast st-help', '?', 'co tento výraz dělá');
+            const akce = mod => () => this._pridejRx(c, mod, re, label, inp);
+            pl.addEventListener('click', akce('+')); mi.addEventListener('click', akce('-'));
+            q.addEventListener('click', () => this._ukazPop(q, pop.t, pop.html));
+            w.append(pl, mi, q); return w;
+        };
+
+        const list = document.createElement('div'); list.className = 'st-rx-list';
+        RX_KNIHOVNA.forEach(v => {
+            const it = document.createElement('div'); it.className = 'st-rx';
+            const t = document.createElement('div'); t.className = 'st-rx-t';
+            const nm = document.createElement('b'); nm.textContent = v.n;
+            const cd = document.createElement('code'); cd.textContent = v.re;
+            t.append(nm, cd);
+            it.append(t, mk('+', () => new RegExp(v.re, v.fl), '/' + v.re + '/' + v.fl, { t: v.pop }, null));
+            list.appendChild(it);
+        });
+        root.appendChild(list);
+
+        const cust = document.createElement('div'); cust.className = 'st-rx-cust';
+        const inp = document.createElement('input'); inp.type = 'text'; inp.className = 'st-rx-in'; inp.placeholder = 'vlastní vzor, např. ^[A-Z]\\d{3}$';
+        const err = document.createElement('div'); err.className = 'st-rx-err';
+        const sestav = () => {
+            const txt = inp.value; if (!txt) throw new Error('Zadejte vzor.');
+            let src = txt, fl = 'i'; const m = txt.match(/^\/([\s\S]+)\/([a-z]*)$/);
+            if (m) { src = m[1]; fl = m[2].replace(/[gy]/g, ''); }
+            this._rxLabel = '/' + src + '/' + fl;
+            return new RegExp(src, fl);
+        };
+        cust.append(inp, mk('+', sestav, null, { html: RX_NAPOVEDA }, { inp, err }), err);
+        root.appendChild(cust);
+        o.appendChild(root);
+        bub.otevri();
+    }
+
+    // popis regexu v samostatné bublině u tlačítka ? (seznam se nepřeskupuje); druhý klik na totéž ? ji zavře
+    _ukazPop(btn, text, html) {
+        const b = this.popBub;
+        if (b.otevrena && b.tl === btn) { b.zavri(); return; }
+        b.tl = btn; b.obsah.textContent = '';
+        const d = document.createElement('div'); d.style.cssText = 'padding:30px 14px 12px;font-size:13.5px';
+        if (html) d.innerHTML = html; else d.textContent = text;
+        b.obsah.appendChild(d); b.otevri();
+    }
+
+    _pridejRx(c, m, mkRe, label, inp) {
+        let re;
+        try { re = mkRe(); } catch (e) {
+            if (inp) { inp.err.textContent = 'Neplatný výraz: ' + e.message; inp.err.style.display = 'block'; this._flash(inp.inp); this.rxBub.prepocitej(); }
+            return;
+        }
+        if (inp) label = this._rxLabel;
+        if (!this.chips.some(x => x.t === 'x' && x.c === c && x.m === m && x.label === label)) this.chips.push({ c, m, t: 'x', re, label });
+        this.rxBub.zavri();
+        this._filtruj();
+    }
+
+    _titulekPM(plus, c) {
+        const r = c >= 0 && this.rozsah[c];
+        if (r) return plus ? 'vybrat hodnoty v rozsahu (např. 10 - 20)' : 'vyloučit hodnoty v rozsahu (např. 10 - 20)';
+        return plus ? 'zobrazit hodnoty shodující se s textem' : 'vyloučit hodnoty shodující se s textem';
+    }
+
+    // přepínací tlačítko rozsahu – chování a styl jako „Klikni na mě“ ze souboru tlacitko.html
+    _btnRozsah(c) {
+        const b = tlac('st-rozsah' + (this.rozsah[c] ? ' st-vybr' : ''), '|<->|',
+            'rozsah: vyloučte nebo vyberte hodnoty v rozsahu mezi hodnotami, mezi nimiž je znak - , < nebo > (včetně mezer kolem nich)');
+        b.addEventListener('pointerdown', () => b.classList.add('st-stisk'));
+        b.addEventListener('pointerup', () => {
+            if (!b.classList.contains('st-stisk')) return;
+            b.classList.remove('st-stisk');
+            b.classList.toggle('st-vybr');
+            this.rozsah[c] = b.classList.contains('st-vybr');
+        });
+        b.addEventListener('pointerleave', () => b.classList.remove('st-stisk'));
+        b.addEventListener('click', e => e.stopPropagation());
+        return b;
+    }
+
+    _poZmenePole() { this._chipy(); this._zvyrazniHlavicky(); }
+
+    /* ---------- inicializace ---------- */
+    _init() {
+        // záhlaví: řazení
+        this.hl.forEach((th, i) => th.addEventListener('click', () => this.seradTabulku(i), this.sig));
+
+        // vyhledávání
+        const run = () => { this._filtruj(); this._naseptavac(); };
+        this.inp.addEventListener('input', this._debounce(run, this.opt.prodleva), this.sig);
+        this.clearBtn.addEventListener('click', () => { this.inp.value = ''; this.acList.innerHTML = ''; this._filtruj(); }, this.sig);
+        this.inp.addEventListener('click', () => {
+            setTimeout(() => {
+                const r = this.wrap.getBoundingClientRect();
+                window.scrollTo({ top: r.top + window.scrollY - 30, left: Math.max(0, r.left + window.scrollX - 10), behavior: 'smooth' });
+            }, 50);
+        }, this.sig);
+        this.acList.addEventListener('click', e => {
+            const li = e.target.closest('li'); if (!li) return;
+            this.inp.value = li.textContent; this.acList.innerHTML = ''; this._filtruj();
+        }, this.sig);
+        document.addEventListener('click', e => {
+            if (!this.inp.contains(e.target) && !this.acList.contains(e.target)) this.acList.innerHTML = '';
+        }, this.sig);
+
+        // klik do buňky = rozbalení (delegace)
+        this.tbody.addEventListener('click', e => {
+            const d = e.target.closest('.st-cc'); if (d) d.classList.add('st-sc');
+        }, this.sig);
+
+        // první vykreslení: změříme výšku řádku, pak spočítáme stránky
+        this.table.style.display = '';
+        this.W = this._odhadSirek();
+        this._rozmery();
+        this._vykresli(0, 0);
+        this._zmerRadky();
+        this._rozmery();
+        this._vykresli(0, 0);
+        this._pocet();
+        this._chipy();
+
+        if (this.paging) {
+            SmartTable._navInit();
+            if (!SmartTable._akt) SmartTable._akt = this;
+            window.addEventListener('scroll', () => this._naScroll(), Object.assign({ passive: true }, this.sig));
+            let to; window.addEventListener('resize', () => {
+                clearTimeout(to); to = setTimeout(() => this._poResize(), 200);
+            }, this.sig);
+            SmartTable._navAkt();
+        }
+    }
+
+    _debounce(f, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => f.apply(this, a), ms); }; }
+
+    /* ---------- ŘAZENÍ ---------- */
+    seradTabulku(c) {
+        this._stav('Řadím…');
+        requestAnimationFrame(() => setTimeout(() => {
+            this._texty();
+            const typ = this.typ(c), asc = this.smer[c], dir = asc ? 1 : -1, T = this.T, k = this.klic(c);
+            let cmp;
+            if (k) cmp = (a, b) => {
+                const x = k[a], y = k[b], nx = x !== x, ny = y !== y;
+                if (nx && ny) return 0; if (nx) return 1; if (ny) return -1;
+                return (x - y) * dir;
+            };
+            else cmp = (a, b) => {
+                const x = T[a][c], y = T[b][c];
+                if (x === '' && y === '') return 0; if (x === '') return 1; if (y === '') return -1;
+                if (x === y) return 0;
+                return (typ === 'mixed' ? ((x.length - y.length) || COLL.compare(x, y)) : COLL_BASE.compare(x, y)) * dir;
+            };
+            this.order.sort(cmp);
+            this.hl.forEach(h => h.classList.remove('asc', 'desc', 'ozn'));
+            this.hl[c].classList.add(asc ? 'asc' : 'desc', 'ozn');
+            this.smer[c] = !asc;
+            this._filtruj();
+        }, 0));
+    }
+
+    /* ---------- VYHLEDÁVÁNÍ / VÝBĚR ---------- */
+    _nazev(c) { return c < 0 ? 'Celá tabulka' : this.hl[c].textContent.trim(); }
+
+    _flash(el) { el.classList.add('st-chyba'); setTimeout(() => el.classList.remove('st-chyba'), 700); }
+
+    // přidá nastavení výběru (plus = zužuje zeleně, mínus = vylučuje červeně) a vyčistí input
+    pridejChip(c, m) {
+        const txt = this.inp.value.trim();
+        if (!txt) { this._flash(this.inp); return; }
+        let ch;
+        if (c >= 0 && this.rozsah[c] && this._jeRozsah(c)) {
+            const r = this._parsujRozsah(c, txt);
+            if (!r) { this._flash(this.inp); this.inp.title = 'Zadejte "a - b", "a < b", "a > b" (mezery kolem znaku) nebo jednostranně "< a" / "> a"'; return; }
+            ch = { c, m, t: 'r', lo: r.lo, hi: r.hi, label: r.label };
+        } else {
+            ch = { c, m, t: 't', q: txt.toLowerCase(), label: txt };
+        }
+        if (!this.chips.some(x => x.c === ch.c && x.m === ch.m && x.t === ch.t && x.label === ch.label)) this.chips.push(ch);
+        this.inp.value = ''; this.acList.innerHTML = '';
+        this._filtruj();
+    }
+
+    _parsujRozsah(c, txt) {
+        const f = this.typ(c) === 'numeric' ? cislo : datum;
+        let m = txt.match(/^(<|>)=?\s*(.+)$/);              // "< 20.9.2016" = do (včetně), "> 20.9.2016" = od (včetně)
+        if (m) {
+            const v = f(m[2].trim()); if (isNaN(v)) return null;
+            return m[1] === '<' ? { lo: -Infinity, hi: v, label: '≤ ' + m[2].trim() } : { lo: v, hi: Infinity, label: '≥ ' + m[2].trim() };
+        }
+        m = txt.match(/^(.+?)\s+(-|<|>)\s+(.+)$/);          // "a - b", "a < b", "a > b"
+        if (!m) return null;
+        let a = f(m[1].trim()), b = f(m[3].trim());
+        if (isNaN(a) || isNaN(b)) return null;
+        if (a > b) [a, b] = [b, a];
+        return { lo: a, hi: b, label: m[1].trim() + ' – ' + m[3].trim() };
+    }
+
+    _fn(cd) {
+        const T = this.T, c = cd.c;
+        if (cd.t === 'r') { const k = this.klic(c), lo = cd.lo, hi = cd.hi; return i => { const v = k[i]; return v >= lo && v <= hi; }; }
+        if (cd.t === 'x') {
+            const re = cd.re;
+            if (c < 0) return i => { const a = T[i]; for (let j = 0; j < a.length; j++) if (re.test(a[j])) return true; return false; };
+            return i => re.test(T[i][c]);
+        }
+        const q = cd.q;
+        if (c < 0) return i => { const a = T[i]; for (let j = 0; j < a.length; j++) if (a[j].toLowerCase().includes(q)) return true; return false; };
+        return i => T[i][c].toLowerCase().includes(q);
+    }
+
+    _predikat() {
+        const conds = this.chips.filter(x => x.t !== 'u');
+        const q = this.inp.value.trim().toLowerCase();
+        if (q) conds.push({ c: this.pole, m: '+', t: 't', q });
+        if (!conds.length) return null;
+        this._texty();
+        const plus = [], minus = [];
+        conds.forEach(cd => (cd.m === '+' ? plus : minus).push(this._fn(cd)));
+        return i => {
+            for (let a = 0; a < plus.length; a++) if (!plus[a](i)) return false;
+            for (let a = 0; a < minus.length; a++) if (minus[a](i)) return false;
+            return true;
+        };
+    }
+
+    _beh() { this._naseptavac(); this._filtruj(); }
+
+    _filtruj() {
+        const pred = this._predikat();
+        this.clearBtn.style.display = this.inp.value.trim() === '' ? 'none' : 'block';
+        if (!pred) this.vis = this.order;
+        else { const v = [], o = this.order; for (let i = 0; i < o.length; i++) if (pred(o[i])) v.push(o[i]); this.vis = v; }
+        const us = this.chips.filter(x => x.t === 'u');
+        if (us.length) {                                   // jen unikátní hodnoty: první řádek pro každou hodnotu, v aktuálním pořadí
+            this._texty(); let v = this.vis; const T = this.T;
+            us.forEach(ch => {
+                const seen = new Set(), out = [], c = ch.c;
+                for (let i = 0; i < v.length; i++) { const k = T[v[i]][c].trim().toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(v[i]); } }
+                v = out;
+            });
+            this.vis = v;
+        }
+        this._pocet(); this._zvyrazniHlavicky(); this._chipy();
+        this._rozmery();
+        this._vykresli(0, this.pc);
+        const r = this.wrap.getBoundingClientRect();
+        if (r.top < 0) window.scrollTo(window.scrollX, r.top + window.scrollY - 10);
+        SmartTable._navAkt();
+    }
+
+    _stav(t) { this.pocetEl.textContent = t; }
+    _pocet() {
+        const f = n => n.toLocaleString('cs-CZ');
+        this.pocetEl.textContent = this.vis.length === this.N ? f(this.N) + ' řádků' : f(this.vis.length) + ' / ' + f(this.N) + ' řádků';
+    }
+
+    // barevné chipy nastavení výběru + tlačítka součtu
+    _chipy() {
+        const box = this.chipsEl; box.textContent = '';
+        this.chips.forEach((ch, i) => {
+            const w = document.createElement('span'); w.className = 'st-chipbox';
+            const s = document.createElement('span'); s.className = 'st-chip ' + (ch.m === '+' ? 'p' : ch.m === '-' ? 'm' : 'u');
+            s.textContent = (ch.t === 'x' ? 'R ' : '') + (ch.m === '+' ? '+ ' : ch.m === '-' ? '− ' : 'U ') + this._nazev(ch.c) + ': ' + ch.label;
+            const x = tlac('st-zavr', '×', 'Odstranit z výběru');
+            x.addEventListener('click', () => { this.chips.splice(i, 1); this._filtruj(); });
+            w.append(s, x); box.appendChild(w);
+        });
+        // součet: sloupce s čísly, na které výběr odkazuje (chipy + aktuálně zvolený sloupec)
+        const cols = new Set(this.chips.filter(ch => ch.c >= 0).map(ch => ch.c));
+        if (this.pole >= 0 && this.inp.value.trim() !== '') cols.add(this.pole);   // právě psané hledání v číselném sloupci
+        this.sigOtev.forEach(c => { if (!cols.has(c)) this.sigOtev.delete(c); });
+        cols.forEach(c => {
+            if (this.typ(c) !== 'numeric') return;
+            const w = document.createElement('span'); w.className = 'st-chipbox';
+            const b = tlac('st-nast', 'Σ', 'Součet sloupce ' + this._nazev(c) + ' v celém výběru');
+            b.addEventListener('click', () => { this.sigOtev.has(c) ? this.sigOtev.delete(c) : this.sigOtev.add(c); this._chipy(); });
+            w.appendChild(b);
+            if (this.sigOtev.has(c)) {
+                const k = this.klic(c), v = this.vis; let sum = 0, n = 0;
+                for (let i = 0; i < v.length; i++) { const x = k[v[i]]; if (x === x) { sum += x; n++; } }
+                const s = document.createElement('span'); s.className = 'st-sum';
+                s.textContent = 'Σ ' + this._nazev(c) + ' = ' + NF.format(Math.round(sum * 1e9) / 1e9) + ' (' + n.toLocaleString('cs-CZ') + ' hodnot)';
+                w.appendChild(s);
+            }
+            box.appendChild(w);
+        });
+    }
+
+    // změna pozadí záhlaví sloupců, ve kterých vyhledávání / výběr právě pracuje
+    _zvyrazniHlavicky() {
+        const q = this.inp.value.trim() !== '';
+        this.hl.forEach((th, i) => {
+            const p = this.chips.some(ch => ch.c === i && ch.m === '+'), m = this.chips.some(ch => ch.c === i && ch.m === '-');
+            th.classList.toggle('hled', q && this.pole === i);
+            th.classList.toggle('hled-p', p);
+            th.classList.toggle('hled-m', m);
+            th.classList.toggle('hled-u', this.chips.some(ch => ch.c === i && ch.m === 'u'));
+        });
+    }
+
+    /* ---------- našeptávač ---------- */
+    _unikaty(mode) {
+        if (this.uniq[mode]) return this.uniq[mode];
+        this._texty();
+        const set = new Set(), idx = mode < 0 ? -1 : mode, MAX = 20000;
+        for (let i = 0; i < this.N && set.size < MAX; i++) {
+            if (idx < 0) { const a = this.T[i]; for (let j = 0; j < a.length; j++) if (a[j]) set.add(a[j]); }
+            else if (this.T[i][idx]) set.add(this.T[i][idx]);
+        }
+        const vals = Array.from(set);
+        return (this.uniq[mode] = { vals, low: vals.map(v => v.toLowerCase()), norm: null });
+    }
+    _norm(s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
+    _lev(a, b) {
+        if (a === b) return 0; if (!a.length) return b.length; if (!b.length) return a.length;
+        let prev = Array.from({ length: b.length + 1 }, (_, i) => i), cur = new Array(b.length + 1);
+        for (let i = 1; i <= a.length; i++) {
+            cur[0] = i;
+            for (let j = 1; j <= b.length; j++) cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1] : 1 + Math.min(prev[j - 1], cur[j - 1], prev[j]);
+            [prev, cur] = [cur, prev];
+        }
+        return prev[b.length];
+    }
+    _naseptavac() {
+        const list = this.acList; list.innerHTML = '';
+        const q = this.inp.value.toLowerCase().trim();
+        if (q.length < 1) return;
+        const u = this._unikaty(this.pole);
+        let res = [];
+        for (let i = 0; i < u.vals.length && res.length < 50; i++) if (u.low[i].includes(q)) res.push(u.vals[i]);
+        if (!res.length) {
+            if (!u.norm) u.norm = u.vals.slice(0, 3000).map(v => this._norm(v.toLowerCase()));
+            const nq = this._norm(q);
+            res = u.norm.map((n, i) => ({ i, d: this._lev(nq, n) })).sort((a, b) => a.d - b.d).slice(0, 50).map(o => u.vals[o.i]);
+        }
+        const fr = document.createDocumentFragment();
+        res.forEach(v => { const li = document.createElement('li'); li.textContent = v; fr.appendChild(li); });
+        list.appendChild(fr);
+    }
+
+    /* ============================================================
+       VIRTUALIZACE / STRÁNKOVÁNÍ
+       V DOM je vždy jen aktuální stránka + sousední stránky (řádky
+       nad/pod a skupiny sloupců vlevo/vpravo). Zbytek existuje jen
+       v paměti jako pole textů – DOM tedy nikdy nenaroste.
+       ============================================================ */
+    _odhadSirek() {            // šířky sloupců z textů (canvas), aby se při stránkování neměnily
+        const cs = getComputedStyle(this.table), fam = cs.fontFamily || 'sans-serif';
+        let ctx = null; try { ctx = document.createElement('canvas').getContext('2d'); } catch (e) { }
+        const mt = (txt, font) => { if (!ctx) return txt.length * 8; ctx.font = font; return ctx.measureText(txt).width; };
+        const fb = '15px ' + fam, fh = '600 14px ' + fam;
+        this._texty();
+        const W = [], step = Math.max(1, Math.floor(this.N / 300));
+        for (let c = 0; c < this.C; c++) {
+            let maxLen = -1, mi = 0;
+            for (let i = 0; i < this.N; i++) { const l = this.T[i][c].length; if (l > maxLen) { maxLen = l; mi = i; } }
+            let cw = this.N ? mt(this.T[mi][c], fb) : 0;
+            for (let i = 0; i < this.N; i += step) { const w = mt(this.T[i][c], fb); if (w > cw) cw = w; }
+            const hw = mt(this.hl[c].textContent.trim(), fh) + 38;
+            W.push(Math.ceil(Math.max(hw, Math.min(cw + 14, 300), 45)));
+        }
+        return W;
+    }
+
+    _line() { return (this.table.tHead.offsetHeight || 36) + 4; }   // lepicí záhlaví je u horního okraje okna
+
+    _rozmery() {
+        if (!this.paging) { this.R = Math.max(1, this.vis.length); this.RP = 1; this.CP = 1; this.skup = [[0, this.C]]; this.colX = [0]; return; }
+        const par = this.wrap.parentElement;
+        const avail = Math.max(200, Math.min(document.documentElement.clientWidth || 1024, (par && par.clientWidth) || 1024) - 4);
+        const W = this.W, tot = W.reduce((a, b) => a + b, 0);
+        const colX = [0]; W.forEach(w => colX.push(colX[colX.length - 1] + w));
+        const skup = [];
+        if (tot <= avail) skup.push([0, this.C]);
+        else {
+            let s = 0, cw = 0;
+            for (let c = 0; c < this.C; c++) {
+                if (cw + W[c] > avail && c > s) { skup.push([s, c]); s = c; cw = 0; }
+                cw += W[c];
+            }
+            skup.push([s, this.C]);
+        }
+        this.colX = colX; this.skup = skup; this.CP = skup.length;
+        const nav = document.getElementById('st-nav');
+        const navH = (nav && nav.offsetHeight ? nav.offsetHeight : 44) + 14;       // ovládání stránkování dole se do stránky počítá
+        const h = (window.innerHeight || 768) - this._line() - navH;
+        this.R = Math.max(3, Math.floor(h / this.avgH));
+        this.RP = Math.max(1, Math.ceil(this.vis.length / this.R));
+        this.pr = clamp(this.pr, 0, this.RP - 1); this.pc = clamp(this.pc, 0, this.CP - 1);
+    }
+
+    _vykresli(pr, pc) {
+        const M = this.vis.length, nb = this.opt.soused;
+        pr = clamp(pr, 0, this.RP - 1); pc = clamp(pc, 0, this.CP - 1);
+        let r0 = 0, r1 = M, c0 = 0, c1 = this.C;
+        if (this.paging) {
+            r0 = Math.max(0, (pr - nb) * this.R); r1 = Math.min(M, (pr + 1 + nb) * this.R);
+            c0 = this.skup[Math.max(0, pc - nb)][0]; c1 = this.skup[Math.min(this.CP - 1, pc + nb)][1];
+        }
+        this.pr = pr; this.pc = pc; this.r0 = r0; this.r1 = r1;
+        const nc = c1 - c0;
+
+        // záhlaví + colgroup jen při změně sloupcového okna
+        if (c0 !== this._c0 || c1 !== this._c1) {
+            this._c0 = c0; this._c1 = c1;
+            while (this.trh.firstChild) this.trh.removeChild(this.trh.firstChild);
+            const fr = document.createDocumentFragment();
+            for (let c = c0; c < c1; c++) fr.appendChild(this.hl[c]);
+            this.trh.appendChild(fr);
+            if (this.paging) {
+                let g = ''; for (let c = c0; c < c1; c++) g += '<col style="width:' + this.W[c] + 'px">';
+                this.cg.innerHTML = g;
+                if (this.CP > 1) {
+                    this.table.style.width = (this.colX[c1] - this.colX[c0]) + 'px';
+                    this.table.style.marginLeft = this.colX[c0] + 'px';
+                    this.wrap.style.width = this.colX[this.C] + 'px';
+                } else { this.table.style.width = ''; this.table.style.marginLeft = ''; this.wrap.style.width = ''; }
+            }
+        }
+
+        let h = '';
+        const sp = n => '<tr class="st-sp"><td colspan="' + nc + '" style="height:' + Math.min(15e6, Math.round(n * this.avgH)) + 'px"></td></tr>';
+        if (M === 0) h = '<tr class="st-nic"><td colspan="' + nc + '">Žádné odpovídající řádky</td></tr>';
+        else {
+            if (r0 > 0) h += sp(r0);
+            const D = this.D, vis = this.vis;
+            for (let k = r0; k < r1; k++) {
+                const row = D[vis[k]];
+                h += '<tr data-k="' + k + '"' + (k & 1 ? ' class="sd"' : '') + '>';
+                for (let c = c0; c < c1; c++) h += '<td><div class="st-cc">' + row[c] + '</div></td>';
+                h += '</tr>';
+            }
+            if (r1 < M) h += sp(M - r1);
+        }
+        this.tbody.innerHTML = h;
+        if (this.paging && M > 0) this._zmerRadky();
+    }
+
+    // změří skutečnou výšku řádků a upraví zástupné řádky
+    _zmerRadky() {
+        const rs = this.tbody.rows, n = rs.length; if (!n) return;
+        const idx = []; for (let i = 0; i < n; i++) if (rs[i].dataset.k !== undefined) idx.push(i);
+        if (!idx.length) return;
+        const step = Math.max(1, Math.floor(idx.length / 40)); let s = 0, c = 0;
+        for (let i = 0; i < idx.length; i += step) { s += rs[idx[i]].offsetHeight; c++; }
+        const a = s / c;
+        if (a > 8) {
+            this.avgH = a;
+            const f = rs[0], l = rs[n - 1], M = this.vis.length;
+            if (f.classList.contains('st-sp')) f.firstChild.style.height = Math.min(15e6, Math.round(this.r0 * a)) + 'px';
+            if (l.classList.contains('st-sp') && l !== f) l.firstChild.style.height = Math.min(15e6, Math.round((M - this.r1) * a)) + 'px';
+        }
+    }
+
+    // index řádku, který je právě pod fixním záhlavím
+    _radekNaCare(line) {
+        const rs = this.tbody.rows, n = rs.length, M = this.vis.length;
+        if (!n || !M) return 0;
+        let a = 0, b = n - 1;
+        while (a <= b && rs[a].dataset.k === undefined) a++;
+        while (b >= a && rs[b].dataset.k === undefined) b--;
+        if (a > b) return 0;
+        const fr = rs[a].getBoundingClientRect();
+        if (fr.top > line) return Math.max(0, +rs[a].dataset.k - Math.ceil((fr.top - line) / this.avgH));
+        const lr = rs[b].getBoundingClientRect();
+        if (lr.bottom < line) return Math.min(M - 1, +rs[b].dataset.k + 1 + Math.floor((line - lr.bottom) / this.avgH));
+        while (a < b) {                              // půlení intervalu
+            const m = (a + b) >> 1;
+            if (rs[m].getBoundingClientRect().bottom > line) b = m; else a = m + 1;
+        }
+        return +rs[a].dataset.k;
+    }
+
+    // aktuální stránka (řádková, sloupcová) podle polohy posuvníků
+    _strana() {
+        if (!this.paging) return [0, 0];
+        const k = this._radekNaCare(this._line());
+        const pr = clamp(Math.round(k / this.R), 0, this.RP - 1);
+        const xin = -this.wrap.getBoundingClientRect().left;
+        let pc = 0, best = Infinity;
+        for (let g = 0; g < this.CP; g++) { const d = Math.abs(this.colX[this.skup[g][0]] - xin); if (d < best) { best = d; pc = g; } }
+        return [pr, pc];
+    }
+
+    _kotva() {
+        const line = this._line(), k = this._radekNaCare(line);
+        const el = this.tbody.querySelector('tr[data-k="' + k + '"]');
+        return { k, y: el ? el.getBoundingClientRect().top : line };
+    }
+    _obnovKotvu(ka) {
+        const el = this.tbody.querySelector('tr[data-k="' + ka.k + '"]'); if (!el) return;
+        const d = el.getBoundingClientRect().top - ka.y;
+        if (Math.abs(d) >= 1) { this._guard = true; window.scrollBy(0, d); requestAnimationFrame(() => { this._guard = false; }); }
+    }
+
+    _naScroll() {
+        if (this._raf) return;
+        this._raf = requestAnimationFrame(() => {
+            this._raf = 0;
+            if (this._guard || this._lock) return;
+            SmartTable._aktivuj(this);
+            const [pr, pc] = this._strana();
+            if (pr !== this.pr || pc !== this.pc) {
+                const ka = this._kotva();
+                this._vykresli(pr, pc);
+                this._obnovKotvu(ka);
+            }
+            SmartTable._navAkt();
+        });
+    }
+
+    _poResize() {
+        const ka = this._kotva(), [pr, pc] = this._strana();
+        this._rozmery();
+        this._vykresli(clamp(Math.round(ka.k / this.R), 0, this.RP - 1), pc);
+        this._obnovKotvu(ka);
+        SmartTable._navAkt();
+    }
+
+    // skok na stránku: zprůhlednění → přeskok/načtení → odprůhlednění (jako v mrizka_webu)
+    skocNa(pr, pc, o) {
+        if (!this.paging || this._lock) return;
+        o = o || { v: true, h: true };
+        pr = clamp(pr, 0, this.RP - 1); pc = clamp(pc, 0, this.CP - 1);
+        const ka = o.v ? null : this._kotva();
+        this._lock = true;
+        const t = this.table;
+        t.style.transition = 'opacity .16s ease-in-out'; t.style.opacity = '0';
+        setTimeout(() => {
+            this._vykresli(pr, pc);
+            let y = window.scrollY, x = window.scrollX;
+            const wr = this.wrap.getBoundingClientRect();
+            if (o.v) {
+                if (pr === 0) y = Math.max(0, wr.top + window.scrollY - 10);
+                else {
+                    const el = this.tbody.querySelector('tr[data-k="' + (pr * this.R) + '"]');
+                    if (el) y = el.getBoundingClientRect().top + window.scrollY - this._line();
+                }
+            }
+            if (o.h) x = pc === 0 ? Math.max(0, wr.left + window.scrollX - 10) : wr.left + window.scrollX + this.colX[this.skup[pc][0]];
+            this._guard = true;
+            window.scrollTo({ top: y, left: x, behavior: 'auto' });
+            if (ka) this._obnovKotvu(ka);
+            requestAnimationFrame(() => { this._guard = false; });
+            SmartTable._navAkt();
+            setTimeout(() => {
+                t.style.opacity = '1';
+                setTimeout(() => { t.style.transition = ''; t.style.opacity = ''; this._lock = false; }, 300);
+            }, 50);
+        }, 300);
+    }
+
+    /* ============================================================
+       SDÍLENÉ OVLÁDÁNÍ STRÁNKOVÁNÍ (jedno pro celou stránku)
+       zleva: [ č. stránky ] [◀] [▶] [▲] [▼]
+       ============================================================ */
+    static _navInit() {
+        if (SmartTable._nav) return;
+        const nav = SmartTable._nav = document.createElement('div'); nav.id = 'st-nav';
+        nav.innerHTML = '<button class="st-nb" id="st-bstr" title="Výběr stránky">1 / 1</button>' +
+            '<button class="st-nb" id="st-bl" title="Sloupce vlevo">◀</button><button class="st-nb" id="st-br" title="Sloupce vpravo">▶</button>' +
+            '<button class="st-nb" id="st-bu" title="Předchozí stránka">▲</button><button class="st-nb" id="st-bd" title="Další stránka">▼</button>';
+        document.body.appendChild(nav);
+        const menu = SmartTable._menu = document.createElement('div'); menu.id = 'st-menu'; menu.className = 'skryt';
+        document.body.appendChild(menu);
+        const $ = id => document.getElementById(id);
+        const akce = f => () => { const t = SmartTable._akt; if (t) { const [pr, pc] = t._strana(); f(t, pr, pc); } };
+        $('st-bu').addEventListener('click', akce((t, pr, pc) => t.skocNa(pr - 1, pc, { v: true, h: false })));
+        $('st-bd').addEventListener('click', akce((t, pr, pc) => t.skocNa(pr + 1, pc, { v: true, h: false })));
+        $('st-bl').addEventListener('click', akce((t, pr, pc) => t.skocNa(pr, pc - 1, { v: false, h: true })));
+        $('st-br').addEventListener('click', akce((t, pr, pc) => t.skocNa(pr, pc + 1, { v: false, h: true })));
+        $('st-bstr').addEventListener('click', e => {
+            e.stopPropagation();
+            if (menu.classList.contains('skryt')) { SmartTable._menuOtevri(); } else menu.classList.add('skryt');
+        });
+        document.addEventListener('click', e => {
+            if (!menu.classList.contains('skryt') && !menu.contains(e.target) && !nav.contains(e.target)) menu.classList.add('skryt');
+        });
+    }
+
+    static _aktivuj(t) {
+        const r = t.wrap.getBoundingClientRect(), h = window.innerHeight;
+        if (r.top < h * 0.6 && r.bottom > h * 0.4 && SmartTable._akt !== t) { SmartTable._akt = t; SmartTable._navAkt(); }
+    }
+
+    static _navAkt() {
+        const nav = SmartTable._nav, t = SmartTable._akt; if (!nav) return;
+        if (!t || !t.paging || t.RP * t.CP <= 1) { nav.style.display = 'none'; SmartTable._menu.classList.add('skryt'); return; }
+        nav.style.display = 'flex';
+        const [pr, pc] = t._lock ? [t.pr, t.pc] : t._strana();
+        const $ = id => document.getElementById(id);
+        $('st-bstr').textContent = (pr * t.CP + pc + 1) + ' / ' + (t.RP * t.CP);
+        $('st-bu').style.display = pr > 0 ? '' : 'none';
+        $('st-bd').style.display = pr < t.RP - 1 ? '' : 'none';
+        $('st-bl').style.display = pc > 0 ? '' : 'none';
+        $('st-br').style.display = pc < t.CP - 1 ? '' : 'none';
+        t._cur = pr * t.CP + pc;
+        const menu = SmartTable._menu;
+        if (!menu.classList.contains('skryt')) menu.querySelectorAll('.st-pn').forEach(b => b.classList.toggle('aktivni', +b.dataset.s === t._cur));
+    }
+
+    // výběr stránky: čísla všech stránek v obdélníku (poměr zlatého řezu); každý řádek oken tabulky
+    // je jedna skupina, při více sloupcových stránkách je oddělen znakem |
+    static _menuOtevri() {
+        const t = SmartTable._akt, menu = SmartTable._menu; if (!t) return;
+        const CP = t.CP, RP = t.RP, cur = t._cur || 0;
+        menu.textContent = '';
+        const fr = document.createDocumentFragment();
+        for (let r = 0; r < RP; r++) {
+            const g = document.createElement('span'); g.className = 'st-grp';
+            for (let c = 0; c < CP; c++) {
+                const i = r * CP + c, b = document.createElement('button');
+                b.type = 'button'; b.className = 'st-pn' + (i === cur ? ' aktivni' : ''); b.textContent = i + 1; b.dataset.s = i;
+                b.addEventListener('click', () => { menu.classList.add('skryt'); t.skocNa(r, c, { v: true, h: true }); });
+                g.appendChild(b);
+            }
+            if (CP > 1 && r < RP - 1) { const sp = document.createElement('span'); sp.className = 'st-sep'; sp.textContent = '|'; g.appendChild(sp); }
+            fr.appendChild(g);
+        }
+        menu.appendChild(fr);
+        menu.style.width = 'auto'; menu.style.maxHeight = 'none';
+        menu.classList.remove('skryt');
+
+        const btn = document.getElementById('st-bstr'), rb = btn.getBoundingClientRect();
+        const cs = getComputedStyle(menu), gap = parseFloat(cs.gap) || 7;
+        const padX = (parseFloat(cs.paddingLeft) || 8) * 2, padY = (parseFloat(cs.paddingTop) || 8) * 2;
+        const gw = menu.firstChild.offsetWidth || 40, gh = menu.firstChild.offsetHeight || 40;
+        const maxW = window.innerWidth - 20;
+        let best = 1, minD = Infinity;
+        for (let u = 1; u <= RP; u++) {
+            const w = u * gw + (u - 1) * gap + padX;
+            if (w > maxW && u > 1) break;
+            const h = Math.ceil(RP / u) * gh + (Math.ceil(RP / u) - 1) * gap + padY;
+            const d = Math.abs(w / h - 1.618);
+            if (d < minD) { minD = d; best = u; }
+        }
+        menu.style.width = Math.ceil(Math.min(maxW, best * gw + (best - 1) * gap + padX)) + 'px';
+        menu.style.maxHeight = Math.max(80, rb.top - 10) + 'px';          // nad tlačítkem; zbytek se odroluje
+        const mw = menu.offsetWidth;
+        menu.style.left = Math.round(Math.max(10, Math.min(rb.left + rb.width / 2 - mw / 2, window.innerWidth - mw - 10))) + 'px';
+        menu.style.bottom = Math.round(window.innerHeight - rb.top) + 'px';
+        const a = menu.querySelector('.aktivni');
+        if (a) menu.scrollTop = a.offsetTop - menu.clientHeight / 2 + a.offsetHeight / 2;
+    }
+}
+
+window.SmartTable = SmartTable;
+})();
+</script>
+
+<script>
+/* INICIALIZACE – stačí id tabulky */
+document.addEventListener('DOMContentLoaded', function () {
+    new SmartTable('lek');                       // stránkování zapnuto
+    // new SmartTable('lek', { strankovani: false });   // stránkování vypnuto
+    // new SmartTable('idPrazdneTabulky', { csvUrl: 'data.csv' });      // CSV ze souboru (záhlaví = 1. řádek, oddělovač ;)
+    // new SmartTable('idPrazdneTabulky', { csv: 'A;B\n1;2', oddelovac: ';' });
+    // new SmartTable('idPrazdneTabulky', { data: { hlavicky: ['A','B'], radky: [[1,2],[3,4]] } });   // JSON
+});
+</script>
+
+</body>
+</html>
